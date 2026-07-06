@@ -149,7 +149,7 @@ class MHSABlock(nn.Module):
             nn.init.zeros_(self.pe.bias)
         else:
             self.pe = None
-        if xca:  # A5 cross-covariance attention: map is head_dim x head_dim (N-invariant), learnable per-head temp (XCiT)
+        if xca:  # A5 cross-covariance attention: map is head_dim x head_dim (N-invariant), per-head temp (XCiT)
             self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
         self.ln1 = nn.LayerNorm(c)
         self.qkv = nn.Linear(c, 3 * c, bias=False)
@@ -203,6 +203,119 @@ class MHSABlock(nn.Module):
         f = self.fc2(self.act(self.fc1(self.ln2(t))))
         t = t + (f if ls2 is None else ls2 * f)
         return t.transpose(1, 2).reshape(b, c, h, w)
+
+
+class _CrossAttn(nn.Module):
+    """Pre-norm multi-head cross-attention: query tokens attend over key/value tokens via SDPA. Length-severing.
+
+    Separate q vs kv Linear projections (the query set and the key set have different token counts, so no fused QKV).
+    Plain `F.scaled_dot_product_attention`, no `F.normalize` (keeps the exported graph to MatMul/Softmax/MatMul and
+    off the XCA channel-attention path), so the block stays export-clean on onnx/trt/ncnn.
+
+    Attributes:
+        num_heads (int): Number of attention heads. c must be divisible by num_heads.
+        head_dim (int): Per-head width, c // num_heads.
+        ln_q (nn.LayerNorm): Pre-norm on the query tokens.
+        ln_kv (nn.LayerNorm): Pre-norm on the key/value tokens.
+        q (nn.Linear): Query projection.
+        kv (nn.Linear): Fused key/value projection over the shared kv token set.
+        proj (nn.Linear): Output projection.
+    """
+
+    def __init__(self, c: int, num_heads: int):
+        """Initialize _CrossAttn with dim c and head count."""
+        super().__init__()
+        assert c % num_heads == 0, f"_CrossAttn: c={c} not divisible by num_heads={num_heads}"
+        self.num_heads = num_heads
+        self.head_dim = c // num_heads
+        self.ln_q = nn.LayerNorm(c)
+        self.ln_kv = nn.LayerNorm(c)
+        self.q = nn.Linear(c, c, bias=False)
+        self.kv = nn.Linear(c, 2 * c, bias=False)
+        self.proj = nn.Linear(c, c, bias=False)
+
+    def forward(self, q_tok: torch.Tensor, kv_tok: torch.Tensor) -> torch.Tensor:
+        """Cross-attend query tokens (B, Nq, C) over key/value tokens (B, Nk, C), return (B, Nq, C)."""
+        b, nq, c = q_tok.shape
+        q = self.q(self.ln_q(q_tok)).reshape(b, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = self.kv(self.ln_kv(kv_tok)).reshape(b, -1, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        k, v = kv[0], kv[1]  # indexed split traces to aten::select (paddle-mappable), not aten::unbind
+        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, nq, c)
+        return self.proj(a)
+
+
+class AttnPoolBottleneck(nn.Module):
+    """Invertible attention-pool bottleneck for stage-4 P5 attention. Dim-preserving 4D in/out.
+
+    Severs the length-coupling of global self-attention: M learned anchor queries cross-attend over the actual P5
+    tokens (N = 49 at 224px, 400 at 640px) to pool EXACTLY M anchors, a stack of MHSABlocks runs the self-attention
+    core at the frozen train-time length M, then M learned grid queries cross-attend over the anchors to scatter back
+    to the detector's NCHW grid. The O(N^2) softmax that dilutes as the grid grows is replaced by O(N*M) pooling plus
+    O(M^2) core self-attention, so a backbone distilled at 224 (M = 49) keeps M = 49 at 640 and the core is
+    length-invariant by construction.
+
+    Inspired by the SigLIP2 / NaViT attention-pool (MAP) head (arXiv:2502.14786, 2307.06304), which uses it only as a
+    final one-vector classification head. Here it is an internal pool-process-unpool bottleneck that preserves the
+    spatial NCHW output detection needs, with a scatter-back cross-attention not present in the source.
+
+    The grid queries live at the train grid (sqrt(M) x sqrt(M)) and are bilinearly interpolated to the running (H, W),
+    so the module works at any resolution from a single parameter. No `F.normalize`, plain SDPA everywhere, so the
+    graph exports clean (MatMul/Softmax/MatMul/Gather/Reshape/Transpose).
+
+    Attributes:
+        anchor_q (nn.Parameter): Learned anchor queries, shape (1, M, C). M is the train-time P5 token count.
+        m (int): Anchor count M. Must be a perfect square (reshaped to a sqrt(M) x sqrt(M) pseudo-grid for the core).
+        gs (int): Anchor grid side, sqrt(M).
+        pool (_CrossAttn): Anchor-query x P5-token cross-attention (pooling).
+        core (nn.ModuleList): depth MHSABlocks over the M-token pseudo-grid (cpe off, no grid-position assumption).
+        grid_q (nn.Parameter): Learned scatter-back grid queries at the train grid, shape (1, C, sqrt(M), sqrt(M)),
+            bilinearly interpolated to the running (H, W) at forward.
+        unpool (_CrossAttn): Grid-query x anchor cross-attention (scatter-back to NCHW).
+    """
+
+    def __init__(
+        self,
+        c: int,
+        num_heads: int = 0,
+        m: int = 49,
+        depth: int = 1,
+        mlp_ratio: float = 4.0,
+        silu: bool = True,
+        ls: float = 0.0,
+        head_dim: int = 32,
+    ):
+        """Initialize AttnPoolBottleneck with dim c, head count (0 derives from head_dim), anchor count M, core depth."""
+        super().__init__()
+        if head_dim:
+            assert c % head_dim == 0, f"AttnPoolBottleneck: c={c} not divisible by head_dim={head_dim}"
+            num_heads = c // head_dim
+        gs = round(m**0.5)
+        assert gs * gs == m, f"AttnPoolBottleneck: M={m} must be a perfect square"
+        self.m = m
+        self.gs = gs
+        self.anchor_q = nn.Parameter(torch.randn(1, m, c) * 0.02)
+        self.pool = _CrossAttn(c, num_heads)
+        # cpe=False: anchors carry no image grid, so the conditional position conv would mix unrelated pool slots
+        self.core = nn.ModuleList(
+            MHSABlock(c, num_heads, mlp_ratio, silu, ls, conv_ffn=True, head_dim=head_dim, cpe=False)
+            for _ in range(depth)
+        )
+        self.grid_q = nn.Parameter(torch.randn(1, c, gs, gs) * 0.02)
+        self.unpool = _CrossAttn(c, num_heads)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass: pool P5 tokens to M anchors, run the length-invariant core, scatter back to (B, C, H, W)."""
+        b, c, h, w = x.shape
+        t = x.flatten(2).transpose(1, 2)  # (B, N, C) P5 tokens
+        anc = self.pool(self.anchor_q.expand(b, -1, -1), t)  # (B, M, C)
+        a4 = anc.transpose(1, 2).reshape(b, c, self.gs, self.gs)  # (B, C, sqrt(M), sqrt(M)) pseudo-grid for the core
+        for blk in self.core:
+            a4 = blk(a4)
+        anc = a4.flatten(2).transpose(1, 2)  # (B, M, C)
+        gq = F.interpolate(self.grid_q, size=(h, w), mode="bilinear", align_corners=False)  # (1, C, H, W)
+        gq = gq.flatten(2).transpose(1, 2).expand(b, -1, -1)  # (B, H*W, C)
+        out = self.unpool(gq, anc)  # (B, H*W, C)
+        return out.transpose(1, 2).reshape(b, c, h, w)
 
 
 class FastViTBlock(UltraViTBlock):

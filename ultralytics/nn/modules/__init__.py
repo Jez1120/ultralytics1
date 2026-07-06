@@ -105,7 +105,7 @@ from .transformer import (
     TransformerEncoderLayer,
     TransformerLayer,
 )
-from .vit_blocks import FastViTBlock, MHSABlock, UltraViTBlock
+from .vit_blocks import AttnPoolBottleneck, FastViTBlock, MHSABlock, UltraViTBlock
 
 __all__ = (
     "AIFI",
@@ -129,6 +129,7 @@ __all__ = (
     "AConv",
     "ADown",
     "Attention",
+    "AttnPoolBottleneck",
     "BNContrastiveHead",
     "Bottleneck",
     "BottleneckCSP",

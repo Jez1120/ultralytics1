@@ -28,6 +28,7 @@ from ultralytics.nn.modules import (
     A2C2f,
     AConv,
     ADown,
+    AttnPoolBottleneck,
     Bottleneck,
     BottleneckCSP,
     C2f,
@@ -1789,7 +1790,7 @@ def parse_model(d, ch, verbose=True):
                     args.extend((True, 1.2))
             if m is C2fCIB:
                 legacy = False
-        elif m in frozenset({AIFI, UltraViTBlock, FastViTBlock, MHSABlock}):
+        elif m in frozenset({AIFI, UltraViTBlock, FastViTBlock, MHSABlock, AttnPoolBottleneck}):
             args = [ch[f], *args]
         elif m is TeacherDetBackbone:
             # Frozen-teacher detection backbone: layer-0 module that maps a 3-channel image to embed_dim feature channels.
