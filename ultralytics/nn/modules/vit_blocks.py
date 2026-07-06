@@ -205,6 +205,169 @@ class MHSABlock(nn.Module):
         return t.transpose(1, 2).reshape(b, c, h, w)
 
 
+class AnchorPoolQueryMix(nn.Module):
+    """Length-decoupled two-stage anchor-pooled cross-attention that replaces stage-4 SDPA. Dim-preserving 4D in/out.
+
+    Inspired by the Perceiver-IO latent bottleneck (arXiv:2107.14795) and SigLIP2 attention pooling (arXiv:2502.14786):
+    a fixed-size latent array cross-attends to a variable-length input so compute and softmax normalization decouple
+    from input length. Both prior forms lose the per-location output detection needs (Perceiver emits latents, SigLIP2
+    emits one pooled vector). This block adds a scatter stage that reads the dense grid back out of the anchors, so the
+    output stays per-location at full resolution, AND pools K/V to a constant M-token budget so BOTH softmaxes are
+    length-constant.
+
+    Stage A (gather): M fixed coordinate-seeded anchors cross-attend as queries to a strided-DW-pooled K/V of the N grid
+    tokens (learnable DW3x3+BN at stride `pool_stride`), producing updated anchors (B, M, c). Stage B (scatter): every
+    one of the N dense grid tokens cross-attends as a query to the M updated anchors, producing dense (B, N, c) output.
+    Stage B softmax normalizes over exactly M keys at ANY resolution; stage A softmax normalizes over the strided-pooled
+    key count, a compile-time constant per deployment imgsz (`pool_stride` is baked for the shipped grid, detectors run
+    fixed imgsz). No softmax ever normalizes over the full N grid, so a block trained at ~224 (49-token P5) runs at 640
+    (400-token P5) with the length-normalized axes bounded, while only the un-normalized query axis N grows. The anchor
+    bottleneck also gives a global receptive field a single dilated conv cannot fully reach at 640. Residual, then the
+    same ConvMlp FFN as MHSABlock.
+
+    Export: strided DWConv pool, two SDPA over bounded key counts, and indexed QKV splits are all static ops at a fixed
+    imgsz. No adaptive pool (its non-factor output-size case breaks the TorchScript ONNX path), no F.normalize, no
+    3-rank normalize, no unbind, no dynamic shape. `fuse()` folds the pooler BN and pre-projects the anchors buffer so
+    the deployed form skips the per-forward BN and anchor reshape.
+
+    Attributes:
+        num_heads (int): Number of attention heads for both SDPA stages. c must be divisible by num_heads; head_dim
+            pins per-head width and derives num_heads = c // head_dim when nonzero (Apple FastViT policy, head_dim 32).
+        head_dim (int): Per-head dim.
+        m (int): Number of anchor slots (M). g = round(sqrt(M)) is the anchor grid side; M is reset to g*g so the anchor
+            grid is exactly square.
+        anchors (nn.Parameter): Coordinate-seeded latent array, shape (1, M, c). Seeded with a 2D sinusoidal position
+            code over the g x g anchor grid so each slot starts anchored to a location before training.
+        pool_dw (nn.Conv2d): Learnable strided depthwise 3x3 conv that pools the N grid tokens to the stage-A K/V source.
+        pool_bn (nn.BatchNorm2d): BN after the pooling conv, folded at `fuse()`.
+        qA (nn.Linear): Stage-A query projection (from anchors).
+        kvA (nn.Linear): Stage-A fused K/V projection (from pooled tokens); indexed channel split.
+        qB (nn.Linear): Stage-B query projection (from dense grid tokens).
+        kvB (nn.Linear): Stage-B fused K/V projection (from updated anchors); indexed channel split.
+        projA (nn.Linear): Stage-A post-attention projection on the anchors.
+        projB (nn.Linear): Stage-B post-attention projection on the dense output.
+        lnA (nn.LayerNorm): Pre-attention norm on the anchors (stage A queries).
+        lnP (nn.LayerNorm): Pre-attention norm on the pooled tokens (stage A K/V).
+        lnB (nn.LayerNorm): Pre-attention norm on the dense grid tokens (stage B queries).
+        ffn_dw (nn.Conv2d): 7x7 DW local-mixing conv opening the ConvMlp FFN (timm FastViT AttentionBlock form).
+        ffn_bn (nn.BatchNorm2d): ConvMlp norm after the DW conv.
+        ffn_pw1 (nn.Conv2d): ConvMlp 1x1 conv to hidden dim.
+        ffn_pw2 (nn.Conv2d): ConvMlp 1x1 conv back to c.
+        act (nn.Module): FFN activation, GELU or SiLU (see UltraViTBlock on the TensorRT fusion difference).
+        ls1 (nn.Parameter): Optional LayerScale on the mixing residual, shaped (C,).
+        ls2 (nn.Parameter): Optional LayerScale on the FFN residual, shaped (C, 1, 1).
+        anchors_flat (torch.Tensor): Fused-form buffer, the pre-normed pre-projected stage-A anchor queries; created by
+            `fuse()`, absent before fusion.
+    """
+
+    def __init__(
+        self,
+        c: int,
+        m: int = 49,
+        mlp_ratio: float = 4.0,
+        silu: bool = False,
+        ls: float = 0.0,
+        head_dim: int = 32,
+        pool_stride: int = 3,
+    ):
+        """Initialize AnchorPoolQueryMix with dim c, anchor count m, FFN ratio, activation, LayerScale, head dim, stride."""
+        super().__init__()
+        assert c % head_dim == 0, f"AnchorPoolQueryMix: c={c} not divisible by head_dim={head_dim}"
+        self.num_heads = c // head_dim
+        self.head_dim = head_dim
+        self.dim = c
+        g = round(m**0.5)
+        self.m = g * g  # square the anchor grid
+        self.anchors = nn.Parameter(self._coord_seed(g, c))
+        # strided DWConv pool: variable N grid -> a bounded pooled-token count (constant per deployment imgsz).
+        # AdaptiveAvgPool2d is avoided: its non-factor output-size case is rejected by the TorchScript ONNX exporter.
+        self.pool_dw = nn.Conv2d(c, c, 3, stride=pool_stride, padding=1, groups=c, bias=False)
+        self.pool_bn = nn.BatchNorm2d(c)
+        self.lnA = nn.LayerNorm(c)
+        self.lnP = nn.LayerNorm(c)
+        self.lnB = nn.LayerNorm(c)
+        self.qA = nn.Linear(c, c, bias=False)
+        self.kvA = nn.Linear(c, 2 * c, bias=False)
+        self.qB = nn.Linear(c, c, bias=False)
+        self.kvB = nn.Linear(c, 2 * c, bias=False)
+        self.projA = nn.Linear(c, c, bias=False)
+        self.projB = nn.Linear(c, c, bias=False)
+        hidden = int(c * mlp_ratio)
+        self.ffn_dw = nn.Conv2d(c, c, 7, padding=3, groups=c, bias=False)
+        self.ffn_bn = nn.BatchNorm2d(c)
+        self.ffn_pw1 = nn.Conv2d(c, hidden, 1)
+        self.ffn_pw2 = nn.Conv2d(hidden, c, 1)
+        self.act = nn.SiLU() if silu else nn.GELU()
+        if ls:
+            self.ls1 = nn.Parameter(ls * torch.ones(c))
+            self.ls2 = nn.Parameter(ls * torch.ones(c, 1, 1))
+
+    @staticmethod
+    def _coord_seed(g: int, c: int) -> torch.Tensor:
+        """Build a (1, g*g, c) 2D sinusoidal position code so each anchor slot starts tied to a grid location."""
+        d = c // 2
+        div = torch.exp(torch.arange(0, d, 2) * (-math.log(10000.0) / max(d, 1)))
+        ys, xs = torch.meshgrid(torch.arange(g), torch.arange(g), indexing="ij")
+        pos = torch.zeros(g * g, c)
+        for coord, off in ((ys.flatten(), 0), (xs.flatten(), d)):
+            a = coord.unsqueeze(1).float() * div
+            pos[:, off : off + a.shape[1] * 2 : 2] = torch.sin(a)
+            pos[:, off + 1 : off + a.shape[1] * 2 : 2] = torch.cos(a)
+        return pos.unsqueeze(0) * 0.02
+
+    def _sdpa(self, q: torch.Tensor, kv: torch.Tensor, b: int) -> torch.Tensor:
+        """Multi-head SDPA from a (B, Nq, C) query and a fused (B, Nk, 2C) K/V, returning (B, Nq, C)."""
+        nq = q.shape[1]
+        q = q.reshape(b, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = kv.reshape(b, -1, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        k, v = kv[0], kv[1]  # indexed split traces to aten::select, x2paddle maps it but not aten::unbind
+        a = F.scaled_dot_product_attention(q, k, v)
+        return a.transpose(1, 2).reshape(b, nq, self.dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass: gather to M anchors, scatter back to the N-token dense grid, residual, ConvMlp FFN."""
+        b, c, h, w = x.shape
+        p = self.pool_bn(self.pool_dw(x)).flatten(2).transpose(1, 2)  # (B, P, C) strided-pooled K/V source
+        t = x.flatten(2).transpose(1, 2)  # (B, N, C) dense grid tokens
+        anchors = self.lnA(self.anchors).expand(b, -1, -1)
+        a = self.projA(self._sdpa(self.qA(anchors), self.kvA(self.lnP(p)), b))  # stage A: (B, M, C) updated anchors
+        d = self.projB(self._sdpa(self.qB(self.lnB(t)), self.kvB(a), b))  # stage B: (B, N, C) dense output
+        ls1 = getattr(self, "ls1", None)
+        t = t + (d if ls1 is None else ls1 * d)
+        x = t.transpose(1, 2).reshape(b, c, h, w)
+        f = self.ffn_pw2(self.act(self.ffn_pw1(self.ffn_bn(self.ffn_dw(x)))))
+        ls2 = getattr(self, "ls2", None)
+        return x + (f if ls2 is None else ls2 * f)
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass on the fused form: folded pooler BN, cached anchor queries, folded ConvMlp BN."""
+        b, c, h, w = x.shape
+        p = self.pool_dw(x).flatten(2).transpose(1, 2)
+        t = x.flatten(2).transpose(1, 2)
+        qa = self.anchors_flat.expand(b, -1, -1)
+        a = self.projA(self._sdpa(qa, self.kvA(self.lnP(p)), b))
+        d = self.projB(self._sdpa(self.qB(self.lnB(t)), self.kvB(a), b))
+        ls1 = getattr(self, "ls1", None)
+        t = t + (d if ls1 is None else ls1 * d)
+        x = t.transpose(1, 2).reshape(b, c, h, w)
+        f = self.ffn_pw2(self.act(self.ffn_pw1(self.ffn_dw(x))))
+        ls2 = getattr(self, "ls2", None)
+        return x + (f if ls2 is None else ls2 * f)
+
+    @torch.no_grad()
+    def fuse(self):
+        """Fold the pooler BN into pool_dw, fold the ConvMlp BN, and cache the pre-projected stage-A anchor queries."""
+        if hasattr(self, "anchors_flat"):
+            return  # already fused
+        from ultralytics.utils.torch_utils import fuse_conv_and_bn
+
+        self.pool_dw = fuse_conv_and_bn(self.pool_dw, self.pool_bn)
+        self.ffn_dw = fuse_conv_and_bn(self.ffn_dw, self.ffn_bn)
+        self.register_buffer("anchors_flat", self.qA(self.lnA(self.anchors)))
+        for attr in ("pool_bn", "ffn_bn"):
+            delattr(self, attr)
+
+
 class FastViTBlock(UltraViTBlock):
     """Deprecated alias of UltraViTBlock, kept so legacy fastvit YAMLs and pickled checkpoints keep loading."""
 

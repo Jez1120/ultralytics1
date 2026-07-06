@@ -105,7 +105,7 @@ from .transformer import (
     TransformerEncoderLayer,
     TransformerLayer,
 )
-from .vit_blocks import FastViTBlock, MHSABlock, UltraViTBlock
+from .vit_blocks import AnchorPoolQueryMix, FastViTBlock, MHSABlock, UltraViTBlock
 
 __all__ = (
     "AIFI",
@@ -128,6 +128,7 @@ __all__ = (
     "A2C2f",
     "AConv",
     "ADown",
+    "AnchorPoolQueryMix",
     "Attention",
     "BNContrastiveHead",
     "Bottleneck",
