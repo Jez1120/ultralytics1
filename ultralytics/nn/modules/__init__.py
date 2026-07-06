@@ -105,7 +105,7 @@ from .transformer import (
     TransformerEncoderLayer,
     TransformerLayer,
 )
-from .vit_blocks import FastViTBlock, MHSABlock, UltraViTBlock
+from .vit_blocks import FastViTBlock, MHSABlock, RepDilatedGlobal, UltraViTBlock
 
 __all__ = (
     "AIFI",
@@ -174,6 +174,7 @@ __all__ = (
     "RTDETRDecoder",
     "RepC3",
     "RepConv",
+    "RepDilatedGlobal",
     "RepNCSPELAN4",
     "RepVGGDW",
     "ResNetLayer",

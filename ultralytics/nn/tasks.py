@@ -61,6 +61,7 @@ from ultralytics.nn.modules import (
     Pose26,
     RepC3,
     RepConv,
+    RepDilatedGlobal,
     RepNCSPELAN4,
     RepVGGDW,
     ResNetLayer,
@@ -253,6 +254,9 @@ class BaseModel(torch.nn.Module):
                     m.fuse_convs()
                     m.forward = m.forward_fuse  # update forward
                 if isinstance(m, RepVGGDW):
+                    m.fuse()
+                    m.forward = m.forward_fuse
+                if isinstance(m, RepDilatedGlobal):
                     m.fuse()
                     m.forward = m.forward_fuse
                 if isinstance(m, Detect) and getattr(m, "end2end", False):
@@ -1789,7 +1793,7 @@ def parse_model(d, ch, verbose=True):
                     args.extend((True, 1.2))
             if m is C2fCIB:
                 legacy = False
-        elif m in frozenset({AIFI, UltraViTBlock, FastViTBlock, MHSABlock}):
+        elif m in frozenset({AIFI, UltraViTBlock, FastViTBlock, MHSABlock, RepDilatedGlobal}):
             args = [ch[f], *args]
         elif m is TeacherDetBackbone:
             # Frozen-teacher detection backbone: layer-0 module that maps a 3-channel image to embed_dim feature channels.

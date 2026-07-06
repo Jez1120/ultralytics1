@@ -205,6 +205,106 @@ class MHSABlock(nn.Module):
         return t.transpose(1, 2).reshape(b, c, h, w)
 
 
+class RepDilatedGlobal(nn.Module):
+    """Reparametrizable multi-dilation depthwise global mixer that replaces stage-4 SDPA. Dim-preserving 4D in/out.
+
+    Inspired by FastViT (arXiv:2303.14189): RepMixer folds a train-time multi-branch conv to `x + DWConv3x3+BN`, and
+    ReparamLargeKernelConv folds multi-kernel branches to one large-kernel conv. This combines both into a global-
+    receptive-field folded dilated mixer whose purpose is to replace stage-4 attention. The mixing path is a sum of
+    depthwise branches DW3x3 at dilation {1, 6, 12} plus a DW1x1, each with its own BN, applied as a LayerScale-gated
+    residual, then the same ConvMlp FFN as MHSABlock. No softmax, so there is no length-normalized axis: doubling the
+    token count leaves every per-neighbor weight unchanged. The d=12 branch reaches +/-24px, covering a full 224 P5
+    grid (7x7) and a large fraction of a 640 P5 grid (20x20) with the SAME folded weights, so a 224-trained model
+    transfers to 640 with zero operator-behavior change on the mixing axis.
+
+    At inference `fuse()` folds each conv+BN, scatter-adds the four fused depthwise kernels into ONE dense 25x25
+    depthwise conv (padding 12), and folds the ConvMlp BN, so the deployed form is a single ConvolutionDepthWise plus
+    the pointwise FFN convs. This is the most export-portable stage-4 block: no F.normalize, no 3-rank normalize, no
+    unbind, no dynamic shape.
+
+    Attributes:
+        mixer_dw (nn.ModuleList): Depthwise 3x3 branches at dilation 1/6/12 (train-time form).
+        mixer_bn (nn.ModuleList): BN after each dilated branch.
+        mixer_pw (nn.Conv2d): Depthwise 1x1 branch (train-time form).
+        mixer_pw_bn (nn.BatchNorm2d): BN after the 1x1 branch.
+        mixer_fused (nn.Conv2d): Single folded 25x25 depthwise conv, created by `fuse()`; absent before fusion.
+        ffn_dw (nn.Conv2d): 7x7 DW local-mixing conv opening the ConvMlp FFN (timm FastViT AttentionBlock form).
+        ffn_bn (nn.BatchNorm2d): ConvMlp norm after the DW conv.
+        ffn_pw1 (nn.Conv2d): ConvMlp 1x1 conv to hidden dim.
+        ffn_pw2 (nn.Conv2d): ConvMlp 1x1 conv back to c.
+        act (nn.Module): FFN activation, GELU or SiLU (see UltraViTBlock on the TensorRT fusion difference).
+        ls1 (nn.Parameter): Optional LayerScale on the mixer residual, shaped (C, 1, 1).
+        ls2 (nn.Parameter): Optional LayerScale on the FFN residual, shaped (C, 1, 1).
+    """
+
+    dilations = (1, 6, 12)  # DW3x3 branch dilations; max 12 sets the folded 25x25 kernel size (padding 12)
+
+    def __init__(self, c: int, mlp_ratio: float = 4.0, silu: bool = False, ls: float = 0.0):
+        """Initialize RepDilatedGlobal with dim c, FFN expansion ratio, activation choice, and LayerScale init."""
+        super().__init__()
+        self.dim = c
+        self.mixer_dw = nn.ModuleList(nn.Conv2d(c, c, 3, padding=d, dilation=d, groups=c, bias=False) for d in self.dilations)
+        self.mixer_bn = nn.ModuleList(nn.BatchNorm2d(c) for _ in self.dilations)
+        self.mixer_pw = nn.Conv2d(c, c, 1, groups=c, bias=False)
+        self.mixer_pw_bn = nn.BatchNorm2d(c)
+        hidden = int(c * mlp_ratio)
+        self.ffn_dw = nn.Conv2d(c, c, 7, padding=3, groups=c, bias=False)
+        self.ffn_bn = nn.BatchNorm2d(c)
+        self.ffn_pw1 = nn.Conv2d(c, hidden, 1)
+        self.ffn_pw2 = nn.Conv2d(hidden, c, 1)
+        self.act = nn.SiLU() if silu else nn.GELU()
+        if ls:
+            self.ls1 = nn.Parameter(ls * torch.ones(c, 1, 1))
+            self.ls2 = nn.Parameter(ls * torch.ones(c, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass: residual multi-dilation mixer + residual ConvMlp FFN, each optionally LayerScale-gated."""
+        m = self.mixer_pw_bn(self.mixer_pw(x))
+        for conv, bn in zip(self.mixer_dw, self.mixer_bn):
+            m = m + bn(conv(x))
+        ls1 = getattr(self, "ls1", None)
+        x = x + (m if ls1 is None else ls1 * m)
+        f = self.ffn_pw2(self.act(self.ffn_pw1(self.ffn_bn(self.ffn_dw(x)))))
+        ls2 = getattr(self, "ls2", None)
+        return x + (f if ls2 is None else ls2 * f)
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass on the fused form: single 25x25 depthwise mixer + ConvMlp FFN."""
+        m = self.mixer_fused(x)
+        ls1 = getattr(self, "ls1", None)
+        x = x + (m if ls1 is None else ls1 * m)
+        f = self.ffn_pw2(self.act(self.ffn_pw1(self.ffn_dw(x))))
+        ls2 = getattr(self, "ls2", None)
+        return x + (f if ls2 is None else ls2 * f)
+
+    @torch.no_grad()
+    def fuse(self):
+        """Fold the four dilated depthwise branches into one dense 25x25 depthwise conv and fold the ConvMlp BN."""
+        if hasattr(self, "mixer_fused"):
+            return  # already fused
+        from ultralytics.utils.torch_utils import fuse_conv_and_bn
+
+        c = self.dim
+        k = 2 * max(self.dilations) + 1  # 25 for dilations up to 12
+        center = k // 2
+        fused = nn.Conv2d(c, c, k, padding=center, groups=c, bias=True)
+        nn.init.zeros_(fused.weight)
+        nn.init.zeros_(fused.bias)
+        for conv, bn, d in zip(self.mixer_dw, self.mixer_bn, self.dilations):
+            fb = fuse_conv_and_bn(conv, bn)  # (C, 1, 3, 3) weight + (C,) bias
+            for i in range(3):
+                for j in range(3):
+                    fused.weight[:, 0, center + (i - 1) * d, center + (j - 1) * d] += fb.weight[:, 0, i, j]
+            fused.bias += fb.bias
+        pw = fuse_conv_and_bn(self.mixer_pw, self.mixer_pw_bn)  # (C, 1, 1, 1) weight + (C,) bias
+        fused.weight[:, 0, center, center] += pw.weight[:, 0, 0, 0]
+        fused.bias += pw.bias
+        self.mixer_fused = fused.requires_grad_(False)
+        self.ffn_dw = fuse_conv_and_bn(self.ffn_dw, self.ffn_bn)
+        for attr in ("mixer_dw", "mixer_bn", "mixer_pw", "mixer_pw_bn", "ffn_bn"):
+            delattr(self, attr)
+
+
 class FastViTBlock(UltraViTBlock):
     """Deprecated alias of UltraViTBlock, kept so legacy fastvit YAMLs and pickled checkpoints keep loading."""
 
