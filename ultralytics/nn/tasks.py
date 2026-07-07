@@ -86,6 +86,7 @@ from ultralytics.utils import (
     emojis,
 )
 from ultralytics.utils.checks import REMOTE_FILE_PREFIXES, check_file, check_requirements, check_suffix, check_yaml
+from ultralytics.utils.class_map import is_default_numeric_names, names_to_list, remap_class_row_state_dict
 from ultralytics.utils.loss import (
     E2ELoss,
     PoseLoss26,
@@ -316,6 +317,15 @@ class BaseModel(torch.nn.Module):
         """
         model = weights["model"] if isinstance(weights, dict) else weights  # torchvision models are not dicts
         csd = model.float().state_dict()  # checkpoint state_dict as FP32
+        self._transfer_state_dict(csd, verbose=verbose)
+
+    def _transfer_state_dict(self, csd, verbose=True):
+        """Transfer a checkpoint state_dict into the model, with partial first-conv copy for multi-channel training.
+
+        Args:
+            csd (dict): Checkpoint state_dict to transfer; entries are intersected with the model's own state_dict.
+            verbose (bool, optional): Whether to log the transfer progress.
+        """
         updated_csd = intersect_dicts(csd, self.state_dict())  # intersect
         self.load_state_dict(updated_csd, strict=False)  # load
         len_updated_csd = len(updated_csd)
@@ -832,6 +842,54 @@ class RTDETRDetectionModel(DetectionModel):
             verbose (bool): Print additional information during initialization.
         """
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
+
+    def load(self, weights, verbose=True, src_names=None, dst_names=None, aliases=None):
+        """Load weights with optional RT-DETR class-row remapping for cross-dataset transfer.
+
+        Args:
+            weights (dict | torch.nn.Module): Pretrained weights to load.
+            verbose (bool, optional): Whether to log the transfer progress.
+            src_names (dict | list, optional): Class names of the source (pretrained) checkpoint.
+            dst_names (dict | list, optional): Class names of the target (current) model.
+            aliases (dict, optional): Extra src-name aliases keyed by normalized dst name, used only when direct name
+                matching fails; falls back to DEFAULT_CLASS_ALIASES when None.
+        """
+        model = weights["model"] if isinstance(weights, dict) else weights
+        csd = model.float().state_dict()
+        state_dict = self.state_dict()
+
+        if src_names is None:
+            src_names = getattr(model, "names", None)
+        if dst_names is None:
+            dst_names = getattr(self, "names", None)
+
+        dn_discard = [
+            k for k in csd if "denoising_class_embed" in k and k in state_dict and csd[k].shape != state_dict[k].shape
+        ]
+        for k in dn_discard:
+            del csd[k]
+            if verbose:
+                LOGGER.info(f"Discarded '{k}' due to class-count mismatch (will be randomly initialized)")
+
+        src_name_list = names_to_list(src_names)
+        dst_name_list = names_to_list(dst_names)
+        names_match = bool(src_name_list) and src_name_list == dst_name_list
+        if (
+            src_names is not None
+            and dst_names is not None
+            and not is_default_numeric_names(src_names)
+            and not is_default_numeric_names(dst_names)
+            and not names_match
+        ):
+            csd, remapped, missing = remap_class_row_state_dict(
+                csd, state_dict, src_names=src_names, dst_names=dst_names, aliases=aliases
+            )
+            if verbose and remapped:
+                LOGGER.info(f"Remapped {len(remapped)} class tensors using source->target class-name map")
+            if verbose and missing:
+                LOGGER.info(f"{len(missing)} target classes were not mapped and kept target initialization")
+
+        self._transfer_state_dict(csd, verbose=verbose)
 
     def _apply(self, fn):
         """Apply a function to all tensors in the model, including decoder anchors and valid mask.

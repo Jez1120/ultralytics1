@@ -775,6 +775,27 @@ def test_utils_torchutils():
     time_sync()
 
 
+def test_utils_class_map():
+    """Test class-name row remapping (matched, alias-driven, unmatched) and numeric-name gating."""
+    from ultralytics.utils.class_map import is_default_numeric_names, remap_class_row_state_dict
+
+    assert is_default_numeric_names({0: "0", 1: "1"})
+    assert not is_default_numeric_names(["person", "car"])
+
+    # Objects365 v2 -> COCO transfer: 'bird' matches 'wild bird' only via the alias table, 'airplane' has no source
+    src_names, dst_names = ["person", "wild bird"], ["person", "bird", "airplane"]
+    src_state = {"score_head.weight": torch.tensor([[1.0], [2.0]]), "score_head.bias": torch.tensor([10.0, 20.0])}
+    dst_state = {"score_head.weight": torch.full((3, 1), -1.0), "score_head.bias": torch.full((3,), -1.0)}
+    remapped, remapped_keys, missing = remap_class_row_state_dict(
+        src_state, dst_state, src_names, dst_names, aliases={"bird": "wild bird"}
+    )
+    got_w, got_b = remapped["score_head.weight"], remapped["score_head.bias"]
+    assert got_w[0, 0].item() == 1.0 and got_b[0].item() == 10.0  # 'person' copied via direct name match
+    assert got_w[1, 0].item() == 2.0 and got_b[1].item() == 20.0  # 'bird' copied via alias -> 'wild bird'
+    assert got_w[2, 0].item() == -1.0 and got_b[2].item() == -1.0  # 'airplane' unmatched -> dst init kept
+    assert len(remapped_keys) == 2 and len(missing) == 1 and missing[0][1] == "airplane"
+
+
 def test_utils_ops():
     """Test utility operations for coordinate transformations and normalizations."""
     from ultralytics.utils.ops import (
@@ -809,7 +830,7 @@ def test_utils_ops():
 
 
 def test_process_mask_empty():
-    """process_mask/process_mask_native/scale_masks must handle 0 detections without crashing."""
+    """Process_mask/process_mask_native/scale_masks must handle 0 detections without crashing."""
     from ultralytics.utils import ops
 
     protos, coeffs, bboxes = torch.rand(32, 160, 160), torch.zeros(0, 32), torch.zeros(0, 4)
