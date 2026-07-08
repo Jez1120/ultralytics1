@@ -269,6 +269,10 @@ Experimentation by NVIDIA led them to recommend using at least 500 calibration i
 
 - **Hardware dependency:** Calibration and performance gains could be highly hardware dependent and model weights are less transferable.
 
+!!! tip "Choosing a confidence threshold for INT8 models"
+
+    Confidence scores are sensitive to quantization error, so Sigmoid and Softmax layers are automatically kept at higher precision during INT8 export to preserve score calibration, mirroring the [OpenVINO](openvino.md) INT8 exporter. INT8 can still shift absolute confidence values even when mAP is preserved, so read the operating confidence threshold from the INT8 model's own [F1 curve](../guides/yolo-performance-metrics.md) rather than reusing a threshold tuned on an FP16 or FP32 model.
+
 ## Ultralytics YOLO TensorRT Export Performance
 
 ### NVIDIA A100
