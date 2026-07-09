@@ -1153,6 +1153,185 @@ class v8OBBLoss(v8DetectionLoss):
         return ang_loss.sum() / target_scores_sum
 
 
+class v8DepthLoss:
+    """Criterion class for computing training losses for YOLO depth estimation.
+
+    Uses scale-invariant log loss (SILog) + gradient-matching loss, following the Depth Anything approach. SILog handles
+    scale ambiguity while gradient loss preserves edges.
+    """
+
+    def __init__(self, model):
+        """Initialize v8DepthLoss."""
+        device = next(model.parameters()).device
+        self.device = device
+        h = model.args  # hyperparameters
+        self.silog_weight = h.silog
+        self.grad_weight = h.silog_grad
+        # SILog variance-focus: 1.0 = fully scale-invariant, 0.0 = plain log-RMSE (scale-dependent).
+        self.silog_lambda = h.silog_lambda
+        # Optional scale-anchored L1 term on the log-depth residual (penalizes absolute offset).
+        self.l1_weight = h.silog_l1
+        # Depth-distance weighting: weight each valid pixel by gt**dist_power (normalized to mean 1).
+        self.dist_power = h.dist_pw
+        # Density gate: when >0, images whose valid-GT fraction >= dense_gate get the dense-only
+        # loss extras (dist_pw far-weighting; MiDaS-normalized coarse gradient levels). Sparse
+        # images (e.g. LiDAR) keep the exact ungated single-scale loss - non-regression by design.
+        self.dense_gate = float(getattr(h, "dense_gate", 0.0) or 0.0)
+        # Gradient-matching pyramid levels and SILog residual trimming. getattr fallbacks keep this
+        # working for models whose args predate these keys / lack them (inference builds, stubs).
+        # grad_scales=1 reproduces the single-scale gradient loss; trim=0.0 disables trimming.
+        self.grad_scales = int(getattr(h, "silog_grad_scales", 4) or 4)
+        self.trim_pct = float(getattr(h, "silog_trim", 0.0) or 0.0)
+        # Sparsity guard for multi-scale gradient matching: coarse pooled cells over sparse GT
+        # (e.g. LiDAR) aggregate too few real pixels, so their gradients are noise (empirically
+        # degrades KITTI). Stop descending the pyramid once the valid fraction < this threshold;
+        # dense indoor GT stays well above it and keeps all levels. None -> default 0.5.
+        v = getattr(h, "silog_grad_min_valid", 0.5)
+        self.grad_min_valid = 0.5 if v is None else float(v)
+        # GT beyond the head's representable range (sigmoid x max_depth) is masked out of the
+        # loss: supervising unreachable targets saturates the sigmoid and, through SILog's
+        # per-image mean coupling, corrupts gradients on in-range pixels too.
+        self.max_depth = None
+        for m in reversed(list(model.modules())):
+            if getattr(m, "max_depth", None) is not None:  # None on log-mode heads (unbounded)
+                self.max_depth = float(m.max_depth)
+                break
+
+    @staticmethod
+    def _grad_l1(pred_log, gt_log, valid_f):
+        """L1 between predicted and GT log-depth spatial gradients (dx, dy), gated by the valid mask.
+
+        Each gradient is zeroed unless both contributing pixels are valid, so edges are only
+        matched where GT is defined.
+        """
+        pred_dx = (pred_log[:, :, :, 1:] - pred_log[:, :, :, :-1]) * valid_f[:, :, :, 1:] * valid_f[:, :, :, :-1]
+        gt_dx = (gt_log[:, :, :, 1:] - gt_log[:, :, :, :-1]) * valid_f[:, :, :, 1:] * valid_f[:, :, :, :-1]
+        pred_dy = (pred_log[:, :, 1:, :] - pred_log[:, :, :-1, :]) * valid_f[:, :, 1:, :] * valid_f[:, :, :-1, :]
+        gt_dy = (gt_log[:, :, 1:, :] - gt_log[:, :, :-1, :]) * valid_f[:, :, 1:, :] * valid_f[:, :, :-1, :]
+        return F.l1_loss(pred_dx, gt_dx) + F.l1_loss(pred_dy, gt_dy)
+
+    def __call__(self, preds, batch):
+        """Calculate depth estimation loss.
+
+        Args:
+            preds (dict | torch.Tensor): Dict with "depth" key or raw tensor of (B, 1, H, W) predicted depth.
+            batch (dict): Dict with "depth" key holding (B, H, W) ground truth depth in meters.
+
+        Returns:
+            loss_sum (torch.Tensor): Total loss scaled by batch size.
+            loss_items (torch.Tensor): Detached per-component [silog, grad] losses.
+        """
+        loss = torch.zeros(2, device=self.device)  # [silog_loss, grad_loss]
+        # Handle both training (dict) and validation (tensor) prediction formats
+        if isinstance(preds, dict):
+            pred_depth = preds["depth"]
+        elif isinstance(preds, torch.Tensor):
+            pred_depth = preds
+        else:
+            pred_depth = preds[0] if isinstance(preds[0], torch.Tensor) else preds
+        gt_depth = batch["depth"].to(self.device)  # (B, H, W)
+
+        if gt_depth.ndim == 3:
+            gt_depth = gt_depth.unsqueeze(1)  # (B, 1, H, W)
+
+        # Upsample prediction to GT resolution (matches DepthValidator). Never resize GT:
+        # bilinear blends invalid zeros into valid sparse GT (e.g. LiDAR), and nearest
+        # decimation discards supervision; pred is dense/smooth so interpolating it is safe.
+        if gt_depth.shape[-2:] != pred_depth.shape[-2:]:
+            # align_corners=True matches the head's internal fusion convention (baked into trained weights)
+            pred_depth = F.interpolate(pred_depth, size=gt_depth.shape[-2:], mode="bilinear", align_corners=True)
+
+        # Valid mask: positive depth values within the head's representable range
+        valid = gt_depth > 0.001
+        if self.max_depth is not None:
+            valid &= gt_depth <= self.max_depth
+        if valid.sum() < 10:
+            # Zero loss for GT-less batches, kept attached to the graph: BaseTrainer calls
+            # backward() unconditionally and a plain zeros tensor has no grad_fn.
+            return pred_depth.sum() * 0.0, loss.detach()
+
+        pred_valid = pred_depth[valid]
+        gt_valid = gt_depth[valid]
+
+        # Clamp predictions to avoid log(0)
+        pred_valid = pred_valid.clamp(min=0.001)
+
+        # SILog loss (scale-invariant log error), optionally depth-distance weighted.
+        log_diff = torch.log(pred_valid) - torch.log(gt_valid)
+        if self.dist_power > 0 and self.dense_gate > 0:
+            # Per-image gating: dense images get gt**p far-weighting; sparse keep uniform.
+            # Per-image mean-1 normalization keeps each image's total weight equal to its
+            # valid-pixel count, so sparse images are exactly invariant vs dist_pw=0.
+            b = gt_depth.shape[0]
+            img_idx = torch.arange(b, device=gt_depth.device).view(-1, 1, 1, 1).expand_as(gt_depth)[valid]
+            vfrac = valid.float().mean(dim=(1, 2, 3))  # (B,) per-image valid fraction
+            dense_px = (vfrac >= self.dense_gate).float()[img_idx]  # per-valid-pixel flag
+            w = torch.where(dense_px > 0, gt_valid.clamp(min=0.001) ** self.dist_power, torch.ones_like(gt_valid))
+            sums = torch.zeros(b, device=w.device, dtype=w.dtype).scatter_add_(0, img_idx, w)
+            cnts = torch.zeros(b, device=w.device, dtype=w.dtype).scatter_add_(0, img_idx, torch.ones_like(w))
+            w = w * (cnts / sums.clamp(min=1e-12))[img_idx]  # per-image mean-1
+        elif self.dist_power > 0:
+            w = gt_valid.clamp(min=0.001) ** self.dist_power
+            w = w / w.mean()  # mean 1 → weighted-mean is just mean(w * x), magnitude preserved
+        else:
+            w = 1.0  # scalar broadcasts; mean(w * x) == mean(x), i.e. uniform (unchanged)
+        # Trim the largest-residual pixels before reducing: presumed-noisy labels (transparent/
+        # reflective surfaces, sparse-LiDAR bleed, sky) otherwise dominate the scale-invariant fit.
+        if self.trim_pct > 0 and log_diff.numel() > 1:
+            # kthvalue, not torch.quantile: quantile hard-fails above 2^24 elements, which dense GT
+            # reaches from batch≈41 at 640x640.
+            k = max(1, round(log_diff.numel() * (1.0 - self.trim_pct)))
+            keep = log_diff.abs() <= log_diff.abs().kthvalue(k).values
+            log_diff = log_diff[keep]
+            if torch.is_tensor(w):
+                w = w[keep]
+                w = w / w.mean()  # renormalize to mean 1 over the kept set (proper weighted mean)
+
+        def wmean(x):
+            return (w * x).mean()
+
+        silog = torch.sqrt(wmean(log_diff**2) - self.silog_lambda * wmean(log_diff) ** 2 + 1e-6)
+        loss[0] = silog * self.silog_weight
+        if self.l1_weight > 0:
+            loss[0] = loss[0] + self.l1_weight * wmean(log_diff.abs())  # scale-anchored term
+
+        # Gradient-matching loss (edge-aware): penalize differences in spatial gradients.
+        # Run it over a pyramid (grad_scales levels, x2 masked-avg-pool per level) so coarse
+        # depth discontinuities are matched too, not just full-resolution edges — the dominant
+        # sharpness lever in MiDaS (L_reg) / Depth Anything V2 (L_gm). grad_scales=1 reproduces
+        # the original single-scale term exactly.
+        pred_log = torch.log(pred_depth.clamp(min=0.001))
+        gt_log = torch.log(gt_depth.clamp(min=0.001))
+        valid_f = valid.float()
+        n_scales = max(self.grad_scales, 1)
+        # Density-gated MiDaS-style pyramid: coarse levels (s>=1) apply only to dense images and
+        # carry 4**-s level weights (MiDaS L_reg), so full-res dominates and total magnitude stays
+        # within ~1.33x single-scale. Sparse images: level 0 only. Ungated: uniform level weights
+        # with the grad_min_valid sparsity guard instead.
+        gated = self.dense_gate > 0 and n_scales > 1
+        dense_b = (valid_f.mean(dim=(1, 2, 3)) >= self.dense_gate).float().view(-1, 1, 1, 1) if gated else None
+        grad_loss = self._grad_l1(pred_log, gt_log, valid_f)  # level 0: all images, full resolution
+        for s in range(1, n_scales):
+            if pred_log.shape[-1] < 4 or pred_log.shape[-2] < 4:
+                break  # too small to pool and still differentiate
+            # Masked x2 average-pool: aggregate only valid pixels so invalid zeros never bleed
+            # into valid neighbors (same rationale as never resizing sparse GT above).
+            vp = F.avg_pool2d(valid_f, 2)
+            if not gated and vp.mean() < self.grad_min_valid:
+                break  # sparsity guard: GT too sparse for reliable coarse gradients
+            denom = vp.clamp(min=1e-6)
+            pred_log = F.avg_pool2d(pred_log * valid_f, 2) / denom
+            gt_log = F.avg_pool2d(gt_log * valid_f, 2) / denom
+            valid_f = (vp > 0).float()
+            # Gated: sparse images' gradient pairs zero out at coarse levels via the dense_b mask.
+            grad_loss = grad_loss + (4.0**-s if gated else 1.0) * self._grad_l1(
+                pred_log, gt_log, valid_f * dense_b if gated else valid_f
+            )
+        loss[1] = grad_loss * self.grad_weight
+
+        return loss.sum() * pred_depth.shape[0], loss.detach()
+
+
 class E2EDetectLoss:
     """Criterion class for computing training losses for end-to-end detection."""
 

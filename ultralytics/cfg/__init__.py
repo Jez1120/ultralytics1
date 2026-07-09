@@ -57,13 +57,14 @@ SOLUTION_MAP = {
 
 # Define valid tasks and modes
 MODES = frozenset({"train", "val", "predict", "export", "track", "benchmark"})
-TASKS = frozenset({"detect", "segment", "classify", "pose", "obb", "semantic"})
+TASKS = frozenset({"detect", "segment", "classify", "pose", "obb", "semantic", "depth"})
 TASK2DATA = {
     "detect": "coco8.yaml",
     "segment": "coco8-seg.yaml",
     "classify": "imagenet10",
     "pose": "coco8-pose.yaml",
     "obb": "dota8.yaml",
+    "depth": "nyu-depth.yaml",
     "semantic": "cityscapes8.yaml",
 }
 TASK2CALIBRATIONDATA = {
@@ -72,6 +73,7 @@ TASK2CALIBRATIONDATA = {
     "classify": "imagenet100",
     "pose": "coco8-pose.yaml",
     "obb": "dota128.yaml",
+    "depth": "nyu-depth.yaml",
     "semantic": "cityscapes8.yaml",
 }
 TASK2MODEL = {
@@ -80,6 +82,7 @@ TASK2MODEL = {
     "classify": "yolo26n-cls.pt",
     "pose": "yolo26n-pose.pt",
     "obb": "yolo26n-obb.pt",
+    "depth": "yolo26n-depth.pt",
     "semantic": "yolo26n-sem.pt",
 }
 TASK2METRIC = {
@@ -88,6 +91,7 @@ TASK2METRIC = {
     "classify": "metrics/accuracy_top1",
     "pose": "metrics/mAP50-95(P)",
     "obb": "metrics/mAP50-95(B)",
+    "depth": "metrics/delta1",
     "semantic": "metrics/mIoU",
 }
 
@@ -199,6 +203,11 @@ CFG_FLOAT_KEYS = frozenset(
         "box",
         "cls",
         "dfl",
+        "silog",
+        "silog_grad",
+        "silog_l1",
+        "dist_pw",
+        "cal_dist_pw",
         "dis",
         "degrees",
         "shear",
@@ -233,6 +242,10 @@ CFG_FRACTION_KEYS = frozenset(
         "iou",
         "fraction",
         "multi_scale",
+        "silog_lambda",
+        "silog_trim",
+        "silog_grad_min_valid",
+        "dense_gate",
     }
 )
 CFG_INT_KEYS = frozenset(
@@ -248,6 +261,7 @@ CFG_INT_KEYS = frozenset(
         "line_width",
         "nbs",
         "save_period",
+        "silog_grad_scales",
     }
 )
 CFG_BOOL_KEYS = frozenset(
@@ -283,6 +297,7 @@ CFG_BOOL_KEYS = frozenset(
         "nms",
         "profile",
         "end2end",
+        "auto_calibrate",
         "cls_remap",
     }
 )

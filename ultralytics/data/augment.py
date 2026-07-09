@@ -54,6 +54,7 @@ class BaseTransform:
         labels = self.apply_image(labels, params)
         labels = self.apply_instances(labels, params)
         labels = self.apply_semantic(labels, params)
+        labels = self.apply_depth(labels, params)
         return labels
 
     def get_params(self, labels):
@@ -99,6 +100,18 @@ class BaseTransform:
 
         Args:
             labels (dict): Dictionary containing 'semantic_mask'.
+            params (dict | None): Parameters from get_params.
+
+        Returns:
+            (dict): Updated labels dictionary.
+        """
+        return labels
+
+    def apply_depth(self, labels, params=None):
+        """Apply transformation to depth map.
+
+        Args:
+            labels (dict): Dictionary containing 'depth'.
             params (dict | None): Parameters from get_params.
 
         Returns:
@@ -332,6 +345,7 @@ class BaseMixTransform(BaseTransform):
         labels = self.apply_image(labels, params)
         labels = self.apply_instances(labels, params)
         labels = self.apply_semantic(labels, params)
+        labels = self.apply_depth(labels, params)
         labels.pop("mix_labels", None)
         return labels
 
@@ -1355,6 +1369,26 @@ class RandomPerspective(BaseTransform):
         labels["semantic_mask"] = mask
         return labels
 
+    def apply_depth(self, labels: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Apply the same projective warp to metric depth maps.
+
+        Depth values remain in meters; only their spatial support is warped. Nearest-neighbor interpolation avoids
+        manufacturing spurious near-zero "valid" pixels when sparse or invalid regions border real depth.
+        """
+        depth = labels.get("depth")
+        if depth is None:
+            return labels
+
+        M = params["M"]
+        size = params["size"]
+        if (size[0] != depth.shape[1] or size[1] != depth.shape[0]) or (M != np.eye(3)).any():
+            if self.perspective:
+                depth = cv2.warpPerspective(depth, M, dsize=size, flags=cv2.INTER_NEAREST, borderValue=0)
+            else:
+                depth = cv2.warpAffine(depth, M[:2], dsize=size, flags=cv2.INTER_NEAREST, borderValue=0)
+        labels["depth"] = depth
+        return labels
+
     @staticmethod
     def box_candidates(
         box1: np.ndarray,
@@ -1599,6 +1633,25 @@ class RandomFlip(BaseTransform):
                 labels["semantic_mask"] = np.ascontiguousarray(np.flipud(labels["semantic_mask"]))
             elif params["direction"] == "horizontal":
                 labels["semantic_mask"] = np.ascontiguousarray(np.fliplr(labels["semantic_mask"]))
+        return labels
+
+    def apply_depth(self, labels: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        """Apply flip to the paired metric depth map.
+
+        Args:
+            labels (dict[str, Any]): Dictionary containing 'depth'.
+            params (dict): Parameters from get_params.
+
+        Returns:
+            (dict): Updated labels with flipped (or unchanged) depth map.
+        """
+        if labels.get("depth") is None:
+            return labels
+        if params["flip"]:
+            if params["direction"] == "vertical":
+                labels["depth"] = np.ascontiguousarray(np.flipud(labels["depth"]))
+            elif params["direction"] == "horizontal":
+                labels["depth"] = np.ascontiguousarray(np.fliplr(labels["depth"]))
         return labels
 
 
@@ -2926,6 +2979,39 @@ def classify_augmentations(
     ]
 
     return T.Compose(primary_tfl + secondary_tfl + final_tfl)
+
+
+class DepthFormat:
+    """Format transform for depth estimation: converts images and depth maps to tensors.
+
+    Applied after LetterBox, so img is already at target shape. Resizes depth to match img, then converts both to
+    tensors.
+    """
+
+    def __call__(self, labels):
+        """Convert img (HWC BGR uint8 -> CHW RGB tensor) and depth (-> (1, H, W) float tensor) in labels."""
+        img = labels.get("img")
+        if img is not None:
+            # Resize depth to match img shape (LetterBox may have changed img size)
+            depth = labels.get("depth")
+            if depth is not None:
+                img_h, img_w = img.shape[:2]
+                if depth.shape[:2] != (img_h, img_w):
+                    # Nearest, not bilinear: avoid blending sparse GT with the invalid background
+                    # (bilinear creates near-zero pixels that corrupt abs_rel = |p-g|/g at eval).
+                    depth = cv2.resize(depth, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+                labels["depth"] = torch.from_numpy(np.ascontiguousarray(depth[None])).float()  # (1, H, W)
+
+            # Convert image: HWC BGR uint8 → CHW RGB uint8 (trainer handles /255 + float conversion)
+            if img.ndim == 2:
+                img = img[:, :, None]
+            img = np.ascontiguousarray(img.transpose(2, 0, 1)[::-1])  # HWC→CHW, BGR→RGB
+            labels["img"] = torch.from_numpy(img)
+
+        # Depth has no box/class targets; drop the detection keys so collate needs no special-casing
+        labels.pop("cls", None)
+        labels.pop("instances", None)
+        return labels
 
 
 # NOTE: keep this class for backward compatibility

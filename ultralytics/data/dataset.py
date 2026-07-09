@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from collections import defaultdict
 from itertools import repeat
 from multiprocessing.pool import ThreadPool
@@ -22,9 +24,13 @@ from ultralytics.utils.torch_utils import TORCHVISION_0_18
 
 from .augment import (
     Compose,
+    DepthFormat,
     Format,
     LetterBox,
+    RandomFlip,
+    RandomHSV,
     RandomLoadText,
+    RandomPerspective,
     SemanticFormat,
     classify_augmentations,
     classify_transforms,
@@ -73,6 +79,11 @@ class YOLODataset(BaseDataset):
         >>> dataset = YOLODataset(img_path="path/to/images", data={"names": {0: "person"}}, task="detect")
         >>> dataset.get_labels()
     """
+
+    # Whether this task is driven by per-image bbox/cls label files under a ``labels/`` tree.
+    # Tasks whose GT lives elsewhere (e.g. depth estimation, GT is a paired ``depth/*.npy`` map)
+    # set this False to skip the "no labels found" / "labels missing" warnings, which are expected.
+    uses_label_files = True
 
     def __init__(self, *args, data: dict | None = None, task: str = "detect", **kwargs):
         """Initialize the YOLODataset.
@@ -149,7 +160,7 @@ class YOLODataset(BaseDataset):
 
         if msgs:
             LOGGER.info("\n".join(msgs))
-        if nf == 0:
+        if nf == 0 and self.uses_label_files:
             if self.augment:  # training requires labels; unlabeled val splits (e.g. COCO test-dev) only warn
                 raise ValueError(f"{self.prefix}No labels found in {path}. {HELP_URL}")
             LOGGER.warning(f"{self.prefix}No labels found in {path}. {HELP_URL}")
@@ -160,6 +171,11 @@ class YOLODataset(BaseDataset):
             save_dataset_cache_file(self.prefix, path, x, DATASET_CACHE_VERSION)
         return x
 
+    @property
+    def cache_path(self) -> Path:
+        """Path of the label-scan .cache file for this split (subclasses may relocate it)."""
+        return Path(self.label_files[0]).parent.with_suffix(".cache")
+
     def get_labels(self) -> list[dict]:
         """Return list of label dictionaries for YOLO training.
 
@@ -169,7 +185,7 @@ class YOLODataset(BaseDataset):
             (list[dict]): List of label dictionaries, each containing information about an image and its annotations.
         """
         self.label_files = img2label_paths(self.im_files)
-        cache_path = Path(self.label_files[0]).parent.with_suffix(".cache")
+        cache_path = self.cache_path
         try:
             cache, exists = load_dataset_cache_file(cache_path), True  # attempt to load a *.cache file
             assert cache["version"] == DATASET_CACHE_VERSION  # matches current version
@@ -209,7 +225,7 @@ class YOLODataset(BaseDataset):
             )
             for lb in labels:
                 lb["segments"] = []
-        if len_cls == 0:
+        if len_cls == 0 and self.uses_label_files:
             LOGGER.warning(f"Labels are missing or empty in {cache_path}, training may not work correctly. {HELP_URL}")
         return labels
 
@@ -316,6 +332,260 @@ class YOLODataset(BaseDataset):
             for i in range(len(new_batch["batch_idx"])):
                 new_batch["batch_idx"][i] += i  # add target image index for build_targets()
             new_batch["batch_idx"] = torch.cat(new_batch["batch_idx"], 0)
+        return new_batch
+
+
+class DepthDataset(YOLODataset):
+    """Dataset for monocular depth estimation with paired RGB + depth map loading.
+
+    Extends YOLODataset to load depth ground truth maps alongside RGB images. Depth maps are stored as .npy files in a
+    parallel directory structure (images/train/*.jpg → depth/train/*.npy).
+
+    Honors the BaseDataset ``cache`` parameter for depth labels too:
+
+    - ``cache='disk'`` builds a stacked .npy and ``mmap_mode='r'`` it. RAM-safe at any
+    dataset size; pages are faulted on demand and evicted under memory pressure.
+    - ``cache='ram'`` builds the same stack and fully loads it into RAM. Fastest, but
+    requires ``N × H × W × 4B`` of RAM (e.g. NYU full train ≈ 30 GB).
+    - ``cache=None`` / ``False`` (default) uses per-file ``np.load`` (legacy behavior).
+
+    The cache is only built when every depth map shares a common shape — otherwise the dataset transparently falls back
+    to per-file np.load.
+
+    Examples:
+        >>> dataset = DepthDataset(img_path="/data/nyu/images/train", data={"nc": 1}, cache="disk")
+    """
+
+    # Depth GT is the paired .npy depth map, not per-image bbox/cls labels under a labels/ tree,
+    # so the detection label scan finds every image a "background" (expected, don't warn).
+    uses_label_files = False
+
+    def __init__(self, *args, **kwargs):
+        """Initialize and (optionally) build the stacked depth-map cache."""
+        super().__init__(*args, **kwargs)
+        self._depth_stack = None  # ndarray (full RAM) or memmap (lazy), shape (N, H, W)
+        if self.cache in ("ram", "disk"):
+            try:
+                self._build_depth_cache(load_to_ram=(self.cache == "ram"))
+            except Exception as e:
+                LOGGER.warning(f"{self.prefix}depth cache build failed, falling back to per-file load: {e}")
+                self._depth_stack = None
+
+    def _depth_path_for(self, im_file: str) -> str:
+        """Map an image path to its companion depth .npy path (last 'images' path component → 'depth')."""
+        parts = list(Path(im_file).parts)
+        for i in range(len(parts) - 1, -1, -1):
+            if parts[i] == "images":
+                parts[i] = "depth"
+                break
+        return str(Path(*parts).with_suffix(".npy"))
+
+    @property
+    def cache_path(self) -> Path:
+        """Store the label-scan cache next to the depth maps (depth datasets have no labels/ tree)."""
+        return Path(self._depth_path_for(self.im_files[0])).parent.with_suffix(".cache")
+
+    def get_labels(self) -> list[dict]:
+        """Load labels, then verify the paired depth maps actually exist.
+
+        Depth GT lives outside the labels/ tree the detection scan checks, so without this check a
+        wrong directory layout (e.g. 'depths/' instead of 'depth/') would train/validate silently
+        against all-zero depth.
+        """
+        labels = super().get_labels()
+        missing = sum(not os.path.exists(self._depth_path_for(lb["im_file"])) for lb in labels)
+        if missing == len(labels):
+            raise FileNotFoundError(
+                f"{self.prefix}No depth maps found for {len(labels)} images. Expected float32-meter .npy files in a "
+                f"'depth/' tree parallel to 'images/' (images/train/x.jpg → depth/train/x.npy). {HELP_URL}"
+            )
+        if missing:
+            LOGGER.warning(
+                f"{self.prefix}{missing}/{len(labels)} depth maps missing; those images load all-invalid (zero) depth."
+            )
+        return labels
+
+    @staticmethod
+    def _depth_hash(files: list[str]) -> str:
+        """Hash depth files by (size, mtime, path). Stronger than utils.get_hash which is size-only.
+
+        Any of: file replaced with same-size content, file touched after a manual edit,
+        or a path reorder will produce a different hash and trigger a cache rebuild.
+        """
+        import hashlib
+
+        h = hashlib.sha256()
+        for p in files:
+            try:
+                st = os.stat(p)
+                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+            except OSError:
+                h.update(f"{p}|MISSING\n".encode())
+        return h.hexdigest()
+
+    def _build_depth_cache(self, load_to_ram: bool = False):
+        """Build a stacked .npy cache of depth maps for fast random access.
+
+        Layout written to disk (next to the depth split dir):
+            <depth_dir>.cache.npy   - stacked array, shape (N, H, W), float32
+            <depth_dir>.cache.json  - manifest {hash, count, shape}
+
+        Cache is rebuilt only if the manifest is missing or any of {file paths,
+        sizes, mtimes} changed. Skips building if depth shapes vary across the split.
+
+        Multi-rank: build runs only on LOCAL_RANK in {-1, 0}; non-zero ranks wait
+        for the cache file to appear, then mmap it.
+
+        Args:
+            load_to_ram: if True, load the entire stack into RAM (cache='ram'); otherwise mmap it lazily (cache='disk').
+        """
+        depth_files = [self._depth_path_for(im) for im in self.im_files]
+        existing = [d for d in depth_files if Path(d).exists()]
+        if not existing:
+            return
+
+        # Read .npy headers via mmap (fast, no data copy) to detect shape uniformity.
+        shapes = {tuple(np.load(d, mmap_mode="r").shape) for d in existing}
+        if len(shapes) != 1:
+            LOGGER.info(f"{self.prefix}depth shapes vary {shapes}; skipping mmap cache (per-file load).")
+            return
+        shape = shapes.pop()
+
+        # Cache path: concat (not with_suffix, which drops trailing components like '.v2').
+        depth_dir = Path(existing[0]).parent
+        cache_path = depth_dir.parent / f"{depth_dir.name}.cache.npy"
+        manifest_path = depth_dir.parent / f"{depth_dir.name}.cache.json"
+        h = self._depth_hash(depth_files)
+
+        rebuild = True
+        if cache_path.exists() and manifest_path.exists():
+            try:
+                m = json.loads(manifest_path.read_text())
+                if m.get("hash") == h and m.get("count") == len(depth_files) and tuple(m.get("shape", ())) == shape:
+                    rebuild = False
+            except Exception:
+                rebuild = True
+
+        if rebuild:
+            n = len(depth_files)
+            nbytes = n * int(np.prod(shape)) * 4
+            # Only rank 0 builds in DDP; other ranks wait for cache_path to appear.
+            if LOCAL_RANK not in {-1, 0}:
+                LOGGER.info(f"{self.prefix}LOCAL_RANK={LOCAL_RANK} waiting for depth cache: {cache_path}")
+                deadline = time.time() + 600  # 10 min cap
+                while time.time() < deadline and not (cache_path.exists() and manifest_path.exists()):
+                    time.sleep(2)
+                if not cache_path.exists():
+                    LOGGER.warning(f"{self.prefix}timed out waiting for depth cache; falling back.")
+                    return
+            else:
+                LOGGER.info(
+                    f"{self.prefix}Building depth mmap cache: {n} × {shape} float32 "
+                    f"→ {cache_path} ({nbytes / 1e9:.2f} GB)"
+                )
+                # Per-PID tmp avoids cross-process collisions on shared FS.
+                tmp = cache_path.parent / f"{cache_path.name}.tmp.{os.getpid()}"
+                tmp.unlink(missing_ok=True)
+                try:
+                    stack = np.lib.format.open_memmap(str(tmp), mode="w+", dtype=np.float32, shape=(n, *shape))
+                    try:
+                        for i, d in enumerate(depth_files):
+                            if Path(d).exists():
+                                stack[i] = np.load(d).astype(np.float32, copy=False)
+                            # Missing files: leave as zeros (open_memmap initializes to 0).
+                        stack.flush()
+                    finally:
+                        del stack  # release the memmap before rename
+                    tmp.replace(cache_path)
+                    manifest_path.write_text(json.dumps({"hash": h, "count": n, "shape": list(shape)}))
+                except Exception:
+                    tmp.unlink(missing_ok=True)  # clean up partial write (disk full, kill, etc.)
+                    raise
+
+        stack = np.load(str(cache_path), mmap_mode=None if load_to_ram else "r")
+        if stack.shape[0] != len(self.im_files):
+            LOGGER.warning(
+                f"{self.prefix}depth cache row count {stack.shape[0]} != {len(self.im_files)}; disabling cache."
+            )
+            return
+        self._depth_stack = stack
+        mode = "RAM" if load_to_ram else "mmap (paged on demand)"
+        LOGGER.info(f"{self.prefix}depth cache ready: {cache_path.name} ({stack.nbytes / 1e9:.2f} GB, {mode})")
+
+    def _load_depth(self, index):
+        """Return the native-resolution depth map for an image (non-finite -> 0 = invalid), or None if missing.
+
+        Sole owner of depth-map loading + sanitization, shared by get_image_and_label (GT for
+        loss/metrics/calibration) and DepthTrainer.plot_training_labels (histogram), so non-finite
+        (+inf/NaN for sky/invalid in some .npy) handling lives in exactly one place.
+        """
+        if self._depth_stack is not None:
+            # np.asarray copies the (ram/mmap) slice into a contiguous owned array so downstream
+            # augmentations don't mutate the cache and don't pin mmap pages.
+            depth = np.asarray(self._depth_stack[index], dtype=np.float32)
+        else:
+            depth_file = self._depth_path_for(self.im_files[index])
+            if not Path(depth_file).exists():
+                return None
+            depth = np.load(depth_file).astype(np.float32)
+        return np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def get_image_and_label(self, index):
+        """Load image, label, and depth map for the given index."""
+        label = super().get_image_and_label(index)
+        h, w = label["resized_shape"]
+        depth = self._load_depth(index)
+        if depth is None:
+            depth = np.zeros((h, w), dtype=np.float32)
+        if depth.shape[:2] != (h, w):
+            # Nearest, not bilinear: sparse (e.g. LiDAR) GT must not blend valid depth with the
+            # zero/invalid background — bilinear creates near-zero "valid" pixels that corrupt
+            # eval metrics (abs_rel = |p-g|/g) and depress delta1. Mirrors SemanticDataset masks.
+            depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_NEAREST)
+        label["depth"] = depth
+        return label
+
+    def build_transforms(self, hyp=None):
+        """Build transforms for depth estimation from the standard augmentation hyperparameters.
+
+        Training reads the cfg augmentation args: ``degrees``/``translate``/``scale``/``shear``/
+        ``perspective`` (geometric warp, applied identically to the paired depth map),
+        ``flipud``/``fliplr`` (flips, also applied to the depth map), and ``hsv_h``/``hsv_s``/``hsv_v``
+        (image-only color jitter). Mixing augmentations (mosaic/mixup/cutmix/copy_paste) do not apply
+        to dense metric depth and are ignored. Validation (augment=False) is deterministic — only
+        LetterBox + DepthFormat, no random transforms.
+        """
+        if self.augment:
+            return Compose(
+                [
+                    RandomPerspective(
+                        degrees=hyp.degrees,
+                        translate=hyp.translate,
+                        scale=hyp.scale,
+                        shear=hyp.shear,
+                        perspective=hyp.perspective,
+                        size=(self.imgsz, self.imgsz),
+                    ),
+                    RandomFlip(direction="vertical", p=hyp.flipud),
+                    RandomFlip(direction="horizontal", p=hyp.fliplr),
+                    RandomHSV(hgain=hyp.hsv_h, sgain=hyp.hsv_s, vgain=hyp.hsv_v),
+                    DepthFormat(),
+                ]
+            )
+        # scale_fill stretch matches the released-weights eval protocol; training reaches the same square
+        # canvas through RandomPerspective's warp, so train and val share the output geometry.
+        letterbox = LetterBox(new_shape=(self.imgsz, self.imgsz), auto=False, scale_fill=True)
+        return Compose([letterbox, DepthFormat()])
+
+    @staticmethod
+    def collate_fn(batch):
+        """Collate samples into batches, stacking depth maps alongside images.
+
+        DepthFormat drops the detection keys (cls/instances), so the parent collate only needs the
+        extra depth stack.
+        """
+        new_batch = YOLODataset.collate_fn(batch)
+        new_batch["depth"] = torch.stack(new_batch["depth"], 0)
         return new_batch
 
 

@@ -184,6 +184,31 @@ class Colors:
 colors = Colors()  # create instance for 'from utils.plots import colors'
 
 
+def colorize_depth(depth: np.ndarray, vmin: float | None = None, vmax: float | None = None) -> np.ndarray:
+    """Map a (H, W) metric-depth array to a BGR uint8 INFERNO image, invalid (<= 0) pixels black.
+
+    Args:
+        depth (np.ndarray): (H, W) depth in meters.
+        vmin (float, optional): Lower bound of the color range; defaults to the valid-pixel minimum.
+        vmax (float, optional): Upper bound of the color range; defaults to the valid-pixel maximum.
+
+    Returns:
+        (np.ndarray): (H, W, 3) BGR uint8 colorized depth.
+    """
+    d = np.asarray(depth, dtype=np.float32)
+    valid = d > 0
+    if vmin is None:
+        vmin = float(d[valid].min()) if valid.any() else 0.0
+    if vmax is None:
+        vmax = float(d[valid].max()) if valid.any() else 1.0
+    if vmax <= vmin:
+        vmax = vmin + 1e-6
+    dn = np.clip((d - vmin) / (vmax - vmin), 0.0, 1.0)
+    color = cv2.applyColorMap((dn * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)  # BGR
+    color[~valid] = 0
+    return color
+
+
 class Annotator:
     """Ultralytics Annotator for train/val mosaics and JPGs and predictions annotations.
 
@@ -448,6 +473,24 @@ class Annotator:
         self.im = cv2.addWeighted(self.im, 1 - alpha, overlay, alpha, 0)
         if self.pil:
             # Convert im back to PIL and update draw
+            self.fromarray(self.im)
+
+    def depth_map(self, depth, alpha: float = 0.6, side_by_side: bool = False):
+        """Render a colorized depth map (normalized min-max) for the image.
+
+        Args:
+            depth (np.ndarray): (H, W) depth in meters.
+            alpha (float): Blend factor for the heatmap overlay (ignored when side_by_side).
+            side_by_side (bool): If True, place the colorized depth next to the image (image | depth) instead of
+                blending on top. Clearer for depth predictions.
+        """
+        if self.pil:
+            self.im = np.asarray(self.im).copy()
+        heat = colorize_depth(depth)
+        if heat.shape[:2] != self.im.shape[:2]:
+            heat = cv2.resize(heat, (self.im.shape[1], self.im.shape[0]))
+        self.im = np.hstack([self.im, heat]) if side_by_side else cv2.addWeighted(self.im, 1 - alpha, heat, alpha, 0)
+        if self.pil:
             self.fromarray(self.im)
 
     def kpts(
@@ -904,6 +947,7 @@ def plot_images(
             sub_annotator.semantic_mask(mask, alpha=0.4)
             im[y : y + h, x : x + w] = sub_annotator.im
             annotator.fromarray(im)
+
     if not save:
         return np.asarray(annotator.im)
     annotator.im.save(fname)  # save
